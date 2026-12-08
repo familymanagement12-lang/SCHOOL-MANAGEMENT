@@ -28,6 +28,9 @@
     "db:migrate:subject-timetable-extension": "node scripts/migrate_subject_timetable_extension.js",
     "db:migrate:learning-assignments": "node scripts/migrate_learning_assignments.js",
     "db:migrate:learning-platform": "node scripts/migrate_learning_platform.js",
+    "db:migrate:postgres-file-storage": "node scripts/migrate_postgres_file_storage.js",
+    "db:migrate:neon-storage-remediation": "node scripts/migrate_neon_storage_remediation.js",
+    "db:backfill:s3-files": "node scripts/backfill_s3_files_to_postgres.js",
     "db:migrate:timetable": "node scripts/migrate_timetable.js",
     "admin:seed": "node scripts/seed_admin.js",
     "demo:school": "node scripts/demo_school_seed.js",
@@ -36,9 +39,11 @@
     "dev:frontend": "npm --prefix frontend run dev",
     "build": "npm --prefix frontend run build",
     "check:backend": "node scripts/check_backend.js",
-    "test": "node --test backend/src/config/*.test.js backend/src/services/*.test.js backend/src/controllers/*.test.js backend/src/middleware/*.test.js backend/src/routes/*.test.js scripts/init_db.test.js scripts/migrationSafety.test.js scripts/migrationEntrypoints.test.js scripts/migrate_learning_assignments.test.js scripts/migrate_learning_platform.test.js scripts/migrate_subject_timetable_extension.test.js scripts/migrate_timetable.test.js"
+    "test": "node --test backend/src/config/*.test.js backend/src/services/*.test.js backend/src/controllers/*.test.js backend/src/middleware/*.test.js backend/src/routes/*.test.js scripts/init_db.test.js scripts/migrationSafety.test.js scripts/migrationEntrypoints.test.js scripts/migrate_learning_assignments.test.js scripts/migrate_learning_platform.test.js scripts/migrate_postgres_file_storage.test.js scripts/migrate_neon_storage_remediation.test.js scripts/backfill_s3_files_to_postgres.test.js scripts/migrate_subject_timetable_extension.test.js scripts/migrate_timetable.test.js"
   },
   "dependencies": {
+    "@neon/config": "^1.14.18",
+    "@neon/env": "^2.1.21",
     "bcryptjs": "^2.4.3",
     "dotenv": "^16.3.1",
     "pg": "^8.11.2"

@@ -1,20 +1,16 @@
 const crypto = require('crypto');
-const path = require('path');
 const { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } = require('@aws-sdk/client-s3');
-const { fileTypeFromBuffer } = require('file-type');
-
-const MAX_FILE_BYTES = 10 * 1024 * 1024;
-const MAX_FILES_PER_UPLOAD = 5;
-const ALLOWED_TYPES = {
-  '.pdf': ['application/pdf'],
-  '.jpg': ['image/jpeg'],
-  '.jpeg': ['image/jpeg'],
-  '.png': ['image/png'],
-  '.doc': ['application/x-cfb', 'application/vnd.ms-office'],
-  '.docx': ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
-};
+const storageReconciliation = require('./storageReconciliation');
+const {
+  MAX_FILE_BYTES,
+  MAX_FILES_PER_UPLOAD,
+  identifySupportedFile,
+  loadUploadBuffer,
+  safeDisplayName,
+} = require('./fileValidation');
 
 let client;
+const STORAGE_TIMEOUT_MS = 30000;
 
 const getBucket = () => process.env.LEARNING_FILES_BUCKET?.trim();
 
@@ -36,47 +32,67 @@ const getClient = () => {
   return client;
 };
 
-const identifySupportedFile = async (file) => {
-  if (!file?.buffer || !Buffer.isBuffer(file.buffer) || file.buffer.length === 0) {
-    throw Object.assign(new Error('Choose a non-empty file.'), { status: 400 });
+const putPrivateFile = async ({ pool, schoolId, assignmentId, resource = 'assignments', kind, file, client }) => {
+  if (!client || typeof client.query !== 'function') {
+    throw new TypeError('putPrivateFile requires a PostgreSQL transaction client.');
   }
-  if (file.buffer.length > MAX_FILE_BYTES) {
-    throw Object.assign(new Error('Each file must be 10 MB or smaller.'), { status: 413 });
-  }
-  const extension = path.extname(file.originalname || '').toLowerCase();
-  const detected = await fileTypeFromBuffer(file.buffer);
-  if (!ALLOWED_TYPES[extension] || !detected || !ALLOWED_TYPES[extension].includes(detected.mime)) {
-    throw Object.assign(new Error('Only matching PDF, DOC, DOCX, JPG, JPEG, and PNG files are allowed.'), { status: 415 });
-  }
-  return { extension, contentType: detected.mime };
-};
-
-const safeDisplayName = (name) => {
-  const basename = path.basename(String(name || 'upload'))
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replace(/[<>:"/\\|?*]/g, '_')
-    .trim()
-    .slice(0, 180);
-  return basename || 'upload';
-};
-
-const putPrivateFile = async ({ schoolId, assignmentId, resource = 'assignments', kind, file }) => {
-  const { contentType } = await identifySupportedFile(file);
+  const buffer = await loadUploadBuffer(file);
+  const { contentType } = await identifySupportedFile({ ...file, buffer });
   const key = `school/${schoolId}/${resource}/${assignmentId}/${kind}/${crypto.randomUUID()}`;
-  await getClient().send(new PutObjectCommand({
-    Bucket: getBucket(),
-    Key: key,
-    Body: file.buffer,
-    ContentLength: file.buffer.length,
-    ContentType: contentType,
-    CacheControl: 'private, no-store, max-age=0',
-    ServerSideEncryption: process.env.LEARNING_FILES_SSE || undefined,
-  }));
+  if (pool) {
+    await storageReconciliation.recordUploadIntent({
+      pool,
+      record: {
+        provider: 's3',
+        schoolId: Number(schoolId),
+        objectKey: key,
+        resource,
+        resourceId: Number(assignmentId),
+        kind: resource === 'assignment-submissions' ? 'submission' : kind,
+      },
+    });
+  }
+  await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [184731, key]);
+  const controller = new AbortController();
+  let timeout;
+  try {
+    await Promise.race([
+      getClient().send(new PutObjectCommand({
+      Bucket: getBucket(),
+      Key: key,
+      Body: buffer,
+      ContentLength: buffer.length,
+      ContentType: contentType,
+      CacheControl: 'private, no-store, max-age=0',
+      ServerSideEncryption: process.env.LEARNING_FILES_SSE || undefined,
+      }), { abortSignal: controller.signal }),
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => {
+          controller.abort();
+          const error = new Error('S3-compatible file upload timed out.');
+          error.code = 'S3_STORAGE_TIMEOUT';
+          error.statusCode = 408;
+          reject(error);
+        }, STORAGE_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (error) {
+    error.storageCleanupRecord = {
+      provider: 's3',
+      storageKey: key,
+      resource,
+      resourceId: Number(assignmentId),
+      kind,
+    };
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
   return {
     storage_key: key,
     original_name: safeDisplayName(file.originalname),
     content_type: contentType,
-    file_size: file.buffer.length,
+    file_size: buffer.length,
   };
 };
 
@@ -85,10 +101,10 @@ const getPrivateFile = (storageKey) => getClient().send(new GetObjectCommand({
   Key: storageKey,
 }));
 
-const deletePrivateFile = (storageKey) => getClient().send(new DeleteObjectCommand({
+const deletePrivateFile = (storageKey, { signal } = {}) => getClient().send(new DeleteObjectCommand({
   Bucket: getBucket(),
   Key: storageKey,
-}));
+}), signal ? { abortSignal: signal } : undefined);
 
 module.exports = {
   MAX_FILE_BYTES,

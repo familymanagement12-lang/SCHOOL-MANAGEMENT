@@ -1,5 +1,7 @@
 const pool = require('../config/db');
 const assignmentStorage = require('../services/assignmentStorage');
+const databaseFileStorage = require('../services/databaseFileStorage');
+const fileStorageProvider = require('../services/fileStorageProvider');
 const { MAX_FILES_PER_UPLOAD } = assignmentStorage;
 const { teacherCanTeach } = require('./assignmentController');
 
@@ -56,13 +58,16 @@ const listStaffMaterials = async (req, res, next) => {
       `SELECT m.id,m.title,m.description,m.status,m.academic_year,m.term,m.term_id,
           m.class_id,c.name AS class_name,m.subject_id,s.name AS subject_name,
           m.teacher_id,u.name AS teacher_name,m.created_at,
-          COALESCE(json_agg(json_build_object('id',f.id,'original_name',f.original_name,
-             'content_type',f.content_type,'file_size',f.file_size)) FILTER (WHERE f.id IS NOT NULL),'[]'::json) AS files
+          COALESCE(json_agg(json_build_object('id',f.id,
+             'original_name',COALESCE(sf.original_name,f.original_name),
+             'content_type',COALESCE(sf.mime_type,f.content_type),
+             'file_size',COALESCE(sf.file_size,f.file_size))) FILTER (WHERE f.id IS NOT NULL),'[]'::json) AS files
        FROM learning_materials m
        JOIN classes c ON c.id=m.class_id AND c.school_id=m.school_id
        JOIN subjects s ON s.id=m.subject_id AND s.school_id=m.school_id
        JOIN users u ON u.id=m.teacher_id AND u.school_id=m.school_id
        LEFT JOIN learning_material_files f ON f.school_id=m.school_id AND f.material_id=m.id
+       LEFT JOIN stored_files sf ON sf.id=f.stored_file_id AND sf.school_id=f.school_id
        WHERE m.school_id=$1 AND ($2::BIGINT IS NULL OR m.term_id=$2)
          AND public.assignment_staff_scope(m.school_id,m.teacher_id,m.class_id,m.subject_id,m.term_id)
        GROUP BY m.id,c.name,s.name,u.name ORDER BY m.created_at DESC,m.id DESC`,
@@ -85,8 +90,8 @@ const createMaterial = async (req, res, next) => {
   if (!req.files?.length || req.files.length > MAX_FILES_PER_UPLOAD) {
     return res.status(400).json({ message: `Attach between one and ${MAX_FILES_PER_UPLOAD} supported files.` });
   }
-  const uploaded = [];
   const client = await pool.connect();
+  const uploadedObjects = [];
   try {
     await client.query('BEGIN');
     const term = await client.query(
@@ -104,25 +109,32 @@ const createMaterial = async (req, res, next) => {
     );
     const materialId = inserted.rows[0].id;
     for (const file of req.files) {
-      const stored = await assignmentStorage.putPrivateFile({
-        schoolId, assignmentId: materialId, resource: 'materials', kind: 'files', file,
+      const stored = await fileStorageProvider.storeFile({
+        pool, client, schoolId, uploadedBy: actorId, file,
+        assignmentId: materialId, resource: 'learning-materials', kind: 'resource',
       });
-      uploaded.push(stored.storage_key);
+      if (stored.storage_key) uploadedObjects.push({
+        provider: stored.provider,
+        storageKey: stored.storage_key,
+        resource: 'learning-materials',
+        resourceId: materialId,
+        kind: 'resource',
+      });
       await client.query(
         `INSERT INTO learning_material_files
-         (school_id,material_id,storage_key,original_name,content_type,file_size,uploaded_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [schoolId,materialId,stored.storage_key,stored.original_name,stored.content_type,stored.file_size,actorId]
+         (school_id,material_id,stored_file_id,storage_key,original_name,content_type,file_size,uploaded_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [schoolId, materialId, stored.stored_file_id || null,
+          stored.storage_key || null, stored.original_name || null,
+          stored.content_type || null, stored.file_size || null, actorId]
       );
     }
     await client.query('COMMIT');
     res.status(201).json({ id: materialId, message: 'Learning material published.' });
   } catch (error) {
+    if (error.storageCleanupRecord) uploadedObjects.push(error.storageCleanupRecord);
     await client.query('ROLLBACK').catch(() => undefined);
-    const cleanup = await Promise.allSettled(uploaded.map((key) => assignmentStorage.deletePrivateFile(key)));
-    cleanup.filter((item) => item.status === 'rejected').forEach((item) => {
-      console.error('Failed to remove an orphaned learning material file:', item.reason);
-    });
+    await fileStorageProvider.cleanupFailedUpload({ pool, schoolId, objects: uploadedObjects });
     next(error);
   } finally { client.release(); }
 };
@@ -132,10 +144,13 @@ const listStudentMaterials = async (req, res, next) => {
     const result = await pool.query(
       `SELECT m.id,m.title,m.description,m.academic_year,m.term,m.created_at,
           c.name AS class_name,s.name AS subject_name,u.name AS teacher_name,
-          json_agg(json_build_object('id',f.id,'original_name',f.original_name,
-            'content_type',f.content_type,'file_size',f.file_size) ORDER BY f.id) AS files
+          json_agg(json_build_object('id',f.id,
+            'original_name',COALESCE(sf.original_name,f.original_name),
+            'content_type',COALESCE(sf.mime_type,f.content_type),
+            'file_size',COALESCE(sf.file_size,f.file_size)) ORDER BY f.id) AS files
        FROM students st JOIN learning_materials m ON m.school_id=st.school_id AND m.class_id=st.class_id
        JOIN learning_material_files f ON f.school_id=m.school_id AND f.material_id=m.id
+       LEFT JOIN stored_files sf ON sf.id=f.stored_file_id AND sf.school_id=f.school_id
        JOIN classes c ON c.id=m.class_id AND c.school_id=m.school_id
        JOIN subjects s ON s.id=m.subject_id AND s.school_id=m.school_id
        JOIN users u ON u.id=m.teacher_id AND u.school_id=m.school_id
@@ -155,18 +170,26 @@ const downloadMaterialFile = async (req, res, next) => {
     let result;
     if (req.user.role === 'student') {
       result = await pool.query(
-        `SELECT f.id,f.storage_key,f.original_name,f.content_type,f.file_size
+        `SELECT f.id,f.storage_key,f.stored_file_id,to_jsonb(f)->>'sha256' AS storage_sha256,
+                COALESCE(sf.original_name,f.original_name) AS original_name,
+                COALESCE(sf.mime_type,f.content_type) AS content_type,
+                COALESCE(sf.file_size,f.file_size) AS file_size
          FROM learning_material_files f JOIN learning_materials m
            ON m.school_id=f.school_id AND m.id=f.material_id
+         LEFT JOIN stored_files sf ON sf.id=f.stored_file_id AND sf.school_id=f.school_id
          JOIN students st ON st.school_id=m.school_id AND st.class_id=m.class_id
          WHERE st.school_id=$1 AND st.user_id=$2 AND m.id=$3 AND f.id=$4 AND m.status='PUBLISHED'`,
         [req.user.school_id,req.user.id,req.params.id,req.params.fileId]
       );
     } else {
       result = await pool.query(
-        `SELECT f.id,f.storage_key,f.original_name,f.content_type,f.file_size
+        `SELECT f.id,f.storage_key,f.stored_file_id,to_jsonb(f)->>'sha256' AS storage_sha256,
+                COALESCE(sf.original_name,f.original_name) AS original_name,
+                COALESCE(sf.mime_type,f.content_type) AS content_type,
+                COALESCE(sf.file_size,f.file_size) AS file_size
          FROM learning_material_files f JOIN learning_materials m
            ON m.school_id=f.school_id AND m.id=f.material_id
+         LEFT JOIN stored_files sf ON sf.id=f.stored_file_id AND sf.school_id=f.school_id
          WHERE m.school_id=$1 AND m.id=$2 AND f.id=$3
            AND public.assignment_staff_scope(m.school_id,m.teacher_id,m.class_id,m.subject_id,m.term_id)`,
         [req.user.school_id,req.params.id,req.params.fileId]
@@ -174,15 +197,40 @@ const downloadMaterialFile = async (req, res, next) => {
     }
     const file = result.rows[0];
     if (!file) return res.status(404).json({ message: 'File not found or you are not authorized to access it.' });
-    const object = await assignmentStorage.getPrivateFile(file.storage_key);
+    if (!file.stored_file_id && !file.storage_key) {
+      return res.status(404).json({ message: 'File content is unavailable. Contact the school administrator.' });
+    }
     res.setHeader('Content-Type',file.content_type);
     res.setHeader('Content-Length',file.file_size);
     res.setHeader('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(file.original_name)}`);
     res.setHeader('Cache-Control','private, no-store, max-age=0');
     res.setHeader('X-Content-Type-Options','nosniff');
-    object.Body.on('error',next);
-    object.Body.pipe(res);
+    const stream = await fileStorageProvider.getFileStream({
+      fileId: file.stored_file_id,
+      storageKey: file.storage_key,
+      schoolId: req.user.school_id,
+      expectedSize: Number(file.file_size),
+      expectedChecksum: file.storage_sha256,
+      resource: 'learning-materials',
+      resourceId: Number(req.params.id),
+      kind: 'resource',
+    });
+    stream.on('error',(error) => {
+      if (res.headersSent) res.destroy(error);
+      else next(error);
+    });
+    stream.pipe(res);
   } catch (error) { next(error); }
 };
 
-module.exports = { getMeta,listStaffMaterials,createMaterial,listStudentMaterials,downloadMaterialFile };
+const getStorageUsage = async (req, res, next) => {
+  try {
+    const usage = await databaseFileStorage.getStorageUsage({ schoolId: req.user.school_id });
+    res.setHeader('Cache-Control','private, no-store, max-age=0');
+    res.json(usage);
+  } catch (error) { next(error); }
+};
+
+module.exports = {
+  getMeta,listStaffMaterials,createMaterial,listStudentMaterials,downloadMaterialFile,getStorageUsage,
+};

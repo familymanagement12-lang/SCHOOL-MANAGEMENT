@@ -2,8 +2,10 @@ node_modules/
 frontend/dist/
 backend/.env
 .env
+.env.local
 *.log
 .DS_Store
 .vscode/
 PREVIEW.html
 SECURITY_REVIEW.md
+.neon

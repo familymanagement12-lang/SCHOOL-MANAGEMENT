@@ -1,5 +1,7 @@
 const pool = require('../config/db');
 const assignmentStorage = require('../services/assignmentStorage');
+const databaseFileStorage = require('../services/databaseFileStorage');
+const fileStorageProvider = require('../services/fileStorageProvider');
 const { MAX_FILES_PER_UPLOAD } = assignmentStorage;
 const { validateAssignmentInput, canSubmit } = require('../services/assignmentPolicy');
 
@@ -420,8 +422,11 @@ const getSubmissions = async (req, res, next) => {
               v.is_late, v.submitted_at AS version_submitted_at,
               mark.score, mark.feedback, mark.private_notes, mark.status AS mark_status,
               COALESCE((SELECT json_agg(json_build_object(
-                'id',f.id,'original_name',f.original_name,'content_type',f.content_type,'file_size',f.file_size
+                'id',f.id,'original_name',COALESCE(sf.original_name,f.original_name),
+                'content_type',COALESCE(sf.mime_type,f.content_type),
+                'file_size',COALESCE(sf.file_size,f.file_size)
               )) FROM assignment_submission_files f
+                LEFT JOIN stored_files sf ON sf.id=f.stored_file_id AND sf.school_id=f.school_id
                 WHERE f.school_id=sub.school_id AND f.submission_id=sub.id AND f.version_id=v.id),
                 '[]'::json) AS files
        FROM assignment_submissions sub
@@ -613,16 +618,24 @@ const getStudentAssignment = async (req, res, next) => {
       [req.user.school_id, result.rows[0].submission_id]
     );
     const files = await pool.query(
-      `SELECT id,original_name,content_type,file_size FROM assignment_attachments
-       WHERE school_id=$1 AND assignment_id=$2 ORDER BY created_at,id`,
+      `SELECT f.id,COALESCE(sf.original_name,f.original_name) AS original_name,
+              COALESCE(sf.mime_type,f.content_type) AS content_type,
+              COALESCE(sf.file_size,f.file_size) AS file_size
+       FROM assignment_attachments f
+       LEFT JOIN stored_files sf ON sf.id=f.stored_file_id AND sf.school_id=f.school_id
+       WHERE f.school_id=$1 AND f.assignment_id=$2 ORDER BY f.created_at,f.id`,
       [req.user.school_id, req.params.id]
     );
     const versions = await pool.query(
       `SELECT v.id,v.version_number,v.answer,v.submitted_at,v.is_late,
-        COALESCE(json_agg(json_build_object('id',f.id,'original_name',f.original_name,'content_type',f.content_type,'file_size',f.file_size))
+        COALESCE(json_agg(json_build_object('id',f.id,
+          'original_name',COALESCE(sf.original_name,f.original_name),
+          'content_type',COALESCE(sf.mime_type,f.content_type),
+          'file_size',COALESCE(sf.file_size,f.file_size))
           FILTER (WHERE f.id IS NOT NULL),'[]'::json) AS files
        FROM assignment_submission_versions v LEFT JOIN assignment_submission_files f
          ON f.school_id=v.school_id AND f.version_id=v.id
+       LEFT JOIN stored_files sf ON sf.id=f.stored_file_id AND sf.school_id=f.school_id
        JOIN assignment_submissions sub ON sub.school_id=v.school_id AND sub.id=v.submission_id
        JOIN students st ON st.school_id=sub.school_id AND st.id=sub.student_id
        WHERE v.school_id=$1 AND st.user_id=$2 AND sub.assignment_id=$3
@@ -669,6 +682,7 @@ const uploadAssignmentFiles = async (req, res, next, isSubmission = false) => {
   const { school_id: schoolId, id: actorId, role } = req.user;
   const assignmentId = Number(req.params.id);
   const uploaded = [];
+  const uploadedObjects = [];
   if (!isPositiveId(assignmentId)) return res.status(400).json({ message: 'Choose a valid assignment.' });
   if (!req.files?.length) return res.status(400).json({ message: 'Choose at least one file to upload.' });
   if (req.files.length > MAX_FILES_PER_UPLOAD) return res.status(400).json({ message: `Upload no more than ${MAX_FILES_PER_UPLOAD} files at a time.` });
@@ -718,20 +732,30 @@ const uploadAssignmentFiles = async (req, res, next, isSubmission = false) => {
         return res.status(400).json({ message: `A submission may contain up to ${MAX_FILES_PER_UPLOAD} files.` });
       }
       for (const file of req.files) {
-        const stored = await assignmentStorage.putPrivateFile({ schoolId, assignmentId, kind: `submissions/${assignment.submission_id}`, file });
-        uploaded.push(stored.storage_key);
+        const stored = await fileStorageProvider.storeFile({
+          pool, client, schoolId, uploadedBy: actorId, file,
+          assignmentId, submissionId: assignment.submission_id,
+          resource: 'assignment-submissions', kind: 'submission',
+        });
+        if (stored.storage_key) uploadedObjects.push({
+          provider: stored.provider,
+          storageKey: stored.storage_key,
+          resource: 'assignment-submissions',
+          resourceId: assignmentId,
+          kind: `submission-${assignment.submission_id}`,
+        });
         const saved = await client.query(
           `INSERT INTO assignment_submission_files
-           (school_id,assignment_id,submission_id,storage_key,original_name,content_type,file_size)
-           VALUES ($1,$2,$3,$4,$5,$6,$7)
-           RETURNING id,original_name,content_type,file_size`,
-          [schoolId, assignmentId, assignment.submission_id, stored.storage_key,
-            stored.original_name, stored.content_type, stored.file_size]
+           (school_id,assignment_id,submission_id,stored_file_id,storage_key,original_name,content_type,file_size)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+          [schoolId, assignmentId, assignment.submission_id, stored.stored_file_id || null,
+            stored.storage_key || null, stored.original_name || null,
+            stored.content_type || null, stored.file_size || null]
         );
-        uploaded[uploaded.length - 1] = { key: stored.storage_key, id: saved.rows[0].id };
+        uploaded.push(saved.rows[0].id);
       }
       await client.query('COMMIT');
-      return res.status(201).json({ files: uploaded.map((file) => file.id) });
+      return res.status(201).json({ files: uploaded });
     }
     const assignment = await getAssignmentForUser(client, schoolId, assignmentId, req.user);
     if (!assignment) {
@@ -743,25 +767,32 @@ const uploadAssignmentFiles = async (req, res, next, isSubmission = false) => {
       return res.status(409).json({ message: 'Reference files can only be changed while an assignment is a draft.' });
     }
     for (const file of req.files) {
-      const stored = await assignmentStorage.putPrivateFile({ schoolId, assignmentId, kind: 'reference', file });
-      uploaded.push(stored.storage_key);
+      const stored = await fileStorageProvider.storeFile({
+        pool, client, schoolId, uploadedBy: actorId, file,
+        assignmentId, resource: 'assignments', kind: 'attachment',
+      });
+      if (stored.storage_key) uploadedObjects.push({
+        provider: stored.provider,
+        storageKey: stored.storage_key,
+        resource: 'assignments',
+        resourceId: assignmentId,
+        kind: 'attachment',
+      });
       await client.query(
         `INSERT INTO assignment_attachments
-         (school_id,assignment_id,storage_key,original_name,content_type,file_size,uploaded_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [schoolId, assignmentId, stored.storage_key, stored.original_name, stored.content_type, stored.file_size, actorId]
+         (school_id,assignment_id,stored_file_id,storage_key,original_name,content_type,file_size,uploaded_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [schoolId, assignmentId, stored.stored_file_id || null,
+          stored.storage_key || null, stored.original_name || null,
+          stored.content_type || null, stored.file_size || null, actorId]
       );
     }
     await client.query('COMMIT');
     res.status(201).json({ message: 'Reference materials uploaded.' });
   } catch (error) {
+    if (error.storageCleanupRecord) uploadedObjects.push(error.storageCleanupRecord);
     await client.query('ROLLBACK');
-    const cleanup = await Promise.allSettled(
-      uploaded.map((file) => assignmentStorage.deletePrivateFile(typeof file === 'string' ? file : file.key))
-    );
-    cleanup.filter((result) => result.status === 'rejected').forEach((result) => {
-      console.error('Failed to remove an orphaned assignment file after database rollback:', result.reason);
-    });
+    await fileStorageProvider.cleanupFailedUpload({ pool, schoolId, objects: uploadedObjects });
     next(error);
   } finally {
     client.release();
@@ -866,7 +897,12 @@ const downloadAssignmentFile = async (req, res, next) => {
     if (req.params.fileType === 'submission') {
       if (req.user.role === 'student') {
         const result = await pool.query(
-          `SELECT f.* FROM assignment_submission_files f
+          `SELECT f.*,to_jsonb(f)->>'sha256' AS storage_sha256,sf.id AS stored_file_id,
+                  COALESCE(sf.original_name,f.original_name) AS stored_original_name,
+                  COALESCE(sf.mime_type,f.content_type) AS stored_mime_type,
+                  COALESCE(sf.file_size,f.file_size) AS stored_file_size
+           FROM assignment_submission_files f
+           LEFT JOIN stored_files sf ON sf.id=f.stored_file_id AND sf.school_id=f.school_id
            JOIN assignment_submissions sub ON sub.school_id=f.school_id AND sub.id=f.submission_id
            JOIN students st ON st.school_id=sub.school_id AND st.id=sub.student_id
            JOIN learning_assignments a ON a.school_id=f.school_id AND a.id=f.assignment_id
@@ -880,8 +916,13 @@ const downloadAssignmentFile = async (req, res, next) => {
         const assignment = await getAssignmentForUser(pool, req.user.school_id, req.params.id, req.user);
         if (assignment) {
           const result = await pool.query(
-            `SELECT * FROM assignment_submission_files
-             WHERE school_id=$1 AND assignment_id=$2 AND id=$3`,
+            `SELECT f.*,to_jsonb(f)->>'sha256' AS storage_sha256,sf.id AS stored_file_id,
+                    COALESCE(sf.original_name,f.original_name) AS stored_original_name,
+                    COALESCE(sf.mime_type,f.content_type) AS stored_mime_type,
+                    COALESCE(sf.file_size,f.file_size) AS stored_file_size
+             FROM assignment_submission_files f
+             LEFT JOIN stored_files sf ON sf.id=f.stored_file_id AND sf.school_id=f.school_id
+             WHERE f.school_id=$1 AND f.assignment_id=$2 AND f.id=$3`,
             [req.user.school_id, assignment.id, req.params.fileId]
           );
           file = result.rows[0];
@@ -889,7 +930,12 @@ const downloadAssignmentFile = async (req, res, next) => {
       }
     } else if (req.user.role === 'student') {
       const result = await pool.query(
-        `SELECT f.* FROM assignment_attachments f
+        `SELECT f.*,to_jsonb(f)->>'sha256' AS storage_sha256,sf.id AS stored_file_id,
+                COALESCE(sf.original_name,f.original_name) AS stored_original_name,
+                COALESCE(sf.mime_type,f.content_type) AS stored_mime_type,
+                COALESCE(sf.file_size,f.file_size) AS stored_file_size
+         FROM assignment_attachments f
+         LEFT JOIN stored_files sf ON sf.id=f.stored_file_id AND sf.school_id=f.school_id
          JOIN assignment_recipients r ON r.school_id=f.school_id AND r.assignment_id=f.assignment_id
          JOIN students st ON st.school_id=r.school_id AND st.id=r.student_id
          JOIN learning_assignments a ON a.school_id=f.school_id AND a.id=f.assignment_id AND a.status='PUBLISHED'
@@ -902,21 +948,47 @@ const downloadAssignmentFile = async (req, res, next) => {
       const assignment = await getAssignmentForUser(pool, req.user.school_id, req.params.id, req.user);
       if (assignment) {
         const result = await pool.query(
-          `SELECT * FROM assignment_attachments WHERE school_id=$1 AND assignment_id=$2 AND id=$3`,
+          `SELECT f.*,to_jsonb(f)->>'sha256' AS storage_sha256,sf.id AS stored_file_id,
+                  COALESCE(sf.original_name,f.original_name) AS stored_original_name,
+                  COALESCE(sf.mime_type,f.content_type) AS stored_mime_type,
+                  COALESCE(sf.file_size,f.file_size) AS stored_file_size
+           FROM assignment_attachments f
+           LEFT JOIN stored_files sf ON sf.id=f.stored_file_id AND sf.school_id=f.school_id
+           WHERE f.school_id=$1 AND f.assignment_id=$2 AND f.id=$3`,
           [req.user.school_id, assignment.id, req.params.fileId]
         );
         file = result.rows[0];
       }
     }
     if (!file) return res.status(404).json({ message: 'File not found or you are not authorized to access it.' });
-    const object = await assignmentStorage.getPrivateFile(file.storage_key);
-    res.setHeader('Content-Type', file.content_type);
-    res.setHeader('Content-Length', file.file_size);
-    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(file.original_name)}`);
+    const originalName = file.stored_original_name || file.original_name;
+    const contentType = file.stored_mime_type || file.content_type;
+    const fileSize = file.stored_file_size || file.file_size;
+    if (!file.stored_file_id && !file.storage_key) {
+      return res.status(404).json({ message: 'File content is unavailable. Contact the school administrator.' });
+    }
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', fileSize);
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(originalName)}`);
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    object.Body.on('error', next);
-    object.Body.pipe(res);
+    const stream = await fileStorageProvider.getFileStream({
+      fileId: file.stored_file_id,
+      storageKey: file.storage_key,
+      schoolId: req.user.school_id,
+      expectedSize: Number(fileSize),
+      expectedChecksum: file.storage_sha256,
+      resource: req.params.fileType === 'submission' ? 'assignment-submissions' : 'assignments',
+      resourceId: Number(req.params.id),
+      kind: req.params.fileType === 'submission'
+        ? `submission-${file.submission_id}`
+        : 'attachment',
+    });
+    stream.on('error', (error) => {
+      if (res.headersSent) res.destroy(error);
+      else next(error);
+    });
+    stream.pipe(res);
   } catch (error) {
     next(error);
   }

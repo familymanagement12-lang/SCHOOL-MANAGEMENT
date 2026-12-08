@@ -55,6 +55,7 @@ test('uploads fail with a controlled unavailable-storage error when no private b
   try {
     await assert.rejects(
       putPrivateFile({
+        client: { async query() {} },
         schoolId: 1,
         assignmentId: 2,
         kind: 'resource',

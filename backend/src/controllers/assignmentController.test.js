@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const pool = require('../config/db');
 const assignmentStorage = require('../services/assignmentStorage');
+const databaseFileStorage = require('../services/databaseFileStorage');
 const {
   createAssignment,
   downloadAssignmentFile,
@@ -26,8 +27,9 @@ const createResponse = () => ({
 
 test('student submission uploads use the student-owned submission path under the mounted API base URL', async () => {
   const originalConnect = pool.connect;
-  const originalPutPrivateFile = assignmentStorage.putPrivateFile;
+  const originalStoreFile = databaseFileStorage.storeFile;
   const statements = [];
+  let stored = false;
   pool.connect = async () => ({
     async query(sql) {
       statements.push(sql);
@@ -47,10 +49,13 @@ test('student submission uploads use the student-owned submission path under the
     },
     release() {},
   });
-  assignmentStorage.putPrivateFile = async () => ({
-    storage_key: 'school/1/assignments/5/submissions/8/test',
-    original_name: 'answer.png', content_type: 'image/png', file_size: 68,
-  });
+  databaseFileStorage.storeFile = async ({ client, schoolId, uploadedBy }) => {
+    assert.ok(client);
+    assert.equal(schoolId, 1);
+    assert.equal(uploadedBy, 22);
+    stored = true;
+    return { id: 501, school_id: 1, original_name: 'answer.png', mime_type: 'image/png', file_size: 68 };
+  };
 
   try {
     const res = createResponse();
@@ -62,12 +67,13 @@ test('student submission uploads use the student-owned submission path under the
     }, res, assert.fail);
     assert.equal(res.statusCode, 201, JSON.stringify(res.body));
     assert.deepEqual(res.body, { files: [44] });
+    assert.equal(stored, true);
     assert.ok(statements.some((sql) => /FROM students st JOIN assignment_submissions/.test(sql)));
     assert.ok(statements.some((sql) => /INSERT INTO assignment_submission_files/.test(sql)));
     assert.equal(statements.at(-1), 'COMMIT');
   } finally {
     pool.connect = originalConnect;
-    assignmentStorage.putPrivateFile = originalPutPrivateFile;
+    databaseFileStorage.storeFile = originalStoreFile;
   }
 });
 

@@ -17,13 +17,18 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.800.0",
+    "@aws-sdk/client-s3": "^3.1186.0",
+    "@aws-sdk/lib-storage": "^3.1186.0",
+    "@aws-sdk/s3-presigned-post": "^3.1186.0",
+    "@aws-sdk/s3-request-presigner": "^3.1186.0",
     "bcryptjs": "^2.4.3",
+    "body-parser": "^1.20.9",
     "cors": "^2.8.5",
     "dotenv": "^16.3.1",
     "exceljs": "^4.4.0",
-    "express": "^4.18.3",
-    "file-type": "^20.5.0",
+    "express": "^4.22.3",
+    "file-type": "^22.3.0",
+    "files-sdk": "^3.2.1",
     "helmet": "^7.0.0",
     "jsonwebtoken": "^9.0.2",
     "mccarthy-hill-school-system": "file:..",
@@ -31,12 +36,18 @@
     "openai": "^7.55.0",
     "pg": "^8.11.2",
     "resend": "^6.12.4",
-    "sharp": "^0.34.2"
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "nodemon": "^3.0.1"
   },
   "overrides": {
-    "qs": "6.16.0"
+    "qs": "6.17.1",
+    "brace-expansion": "5.1.4",
+    "minimatch": "11.0.11",
+    "unzipper": "0.12.5",
+    "exceljs": {
+      "uuid": "11.1.1"
+    }
   }
 }

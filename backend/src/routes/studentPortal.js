@@ -11,24 +11,10 @@ const {
 } = require('../controllers/studentPortalController');
 const assignments = require('../controllers/assignmentController');
 const learningMaterials = require('../controllers/learningMaterialController');
-const multer = require('multer');
-const { MAX_FILE_BYTES, MAX_FILES_PER_UPLOAD } = require('../services/assignmentStorage');
+const { createFileUploadMiddleware } = require('../middleware/fileUpload');
 
 const router = express.Router();
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_FILE_BYTES, files: MAX_FILES_PER_UPLOAD, fields: 10, parts: 20 },
-});
-const handleUpload = (req, res, next) => upload.array('files', MAX_FILES_PER_UPLOAD)(req, res, (error) => {
-  if (error instanceof multer.MulterError) {
-    return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
-      message: error.code === 'LIMIT_FILE_SIZE'
-        ? 'Each file must be 10 MB or smaller.'
-        : 'Upload no more than five files in one request.',
-    });
-  }
-  next(error);
-});
+const handleUpload = createFileUploadMiddleware();
 
 router.use(authenticate, authorize(['student']));
 router.get('/dashboard', getDashboard);

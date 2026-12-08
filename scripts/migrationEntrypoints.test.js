@@ -39,6 +39,15 @@ test('every package migration command reaches a guarded runner or protected alia
   }
 });
 
+test('S3 backfill command is guarded and does not fall back to an application database URL', () => {
+  const command = packageJson.scripts['db:backfill:s3-files'];
+  assert.match(command, /scripts\/backfill_s3_files_to_postgres\.js/);
+  const body = source('backfill_s3_files_to_postgres.js');
+  assert.match(body, /withMigrationLock/);
+  assert.doesNotMatch(body, /process\.env\.DATABASE_URL\b/);
+  assert.doesNotMatch(body, /new Pool\(/);
+});
+
 test('data seed entry points use the shared target, identity, lock and transaction guard', () => {
   for (const filename of ['seed_admin.js','demo_school_seed.js','setup_timetable_demo.js']) {
     const body = source(filename);
@@ -54,6 +63,8 @@ test('legacy migration scripts cannot open a pool or fall back to DATABASE_URL',
     'migrate_subject_timetable_extension.js',
     'migrate_learning_assignments.js',
     'migrate_learning_platform.js',
+    'migrate_postgres_file_storage.js',
+    'migrate_neon_storage_remediation.js',
   ]);
   const names = fs.readdirSync(scriptsDirectory).filter((name) => /^migrate_.*\.js$/.test(name) && !name.endsWith('.test.js'));
   for (const name of names) {
