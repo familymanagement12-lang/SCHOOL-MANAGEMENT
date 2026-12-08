@@ -7,7 +7,7 @@ import {
   createBook, getActiveLoansByBookCode, getBooks, getBorrowers, getLibraryDashboard, getLoans, lookupBookByIsbn,
   getMyLoans, issueLoan, returnLoan, updateBook
 } from '../api/library';
-import { printBarcodeLabel } from '../utils/barcode';
+import { normalizeBarcodeCode, printBarcodeLabel } from '../utils/barcode';
 
 const blankBook = {
   title: '', author: '', isbn: '', book_code: '', category: 'General',
@@ -74,7 +74,7 @@ function LibraryWorkspace() {
   };
 
   const updateBookCode = (rawCode) => {
-    const code = rawCode.toUpperCase();
+    const code = normalizeBarcodeCode(rawCode);
     setBook((current) => ({ ...current, book_code: code }));
     setError('');
     setMessage('');
@@ -109,7 +109,7 @@ function LibraryWorkspace() {
   };
 
   const selectScannedBook = (rawCode) => {
-    const code = String(rawCode || '').trim().toLocaleUpperCase();
+    const code = normalizeBarcodeCode(rawCode);
     const isbnCode = code.replace(/[^A-Z0-9]/g, '');
     if (!code) return;
     const catalogue = booksRef.current;
@@ -309,7 +309,7 @@ function LibraryWorkspace() {
   };
 
   const scanReturn = async (rawCode) => {
-    const code = String(rawCode || '').trim().toUpperCase();
+    const code = normalizeBarcodeCode(rawCode);
     if (!code || busy) return;
     window.clearTimeout(returnScanTimer.current);
     setReturnCode('');

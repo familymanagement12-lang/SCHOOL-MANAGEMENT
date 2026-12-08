@@ -1,5 +1,10 @@
 const pool = require('../config/db');
 
+const normalizeBarcodeCode = (rawCode) => String(rawCode || '')
+  .replace(/[\u0000-\u001F\u007F]/g, '')
+  .trim()
+  .toUpperCase();
+
 const listBooks = async (req, res, next) => {
   try {
     const { school_id } = req.user;
@@ -18,8 +23,8 @@ const dashboard = async (req, res, next) => {
 const createBook = async (req, res, next) => {
   const { title, author, isbn, book_code, category, publisher, shelf_location, total_copies } = req.body;
   const copies = Number(total_copies ?? 1);
-  if (!title?.trim() || !author?.trim() || !book_code?.trim() || !/^[A-Za-z0-9 .$/+%-]{1,40}$/.test(book_code.trim()) || !Number.isInteger(copies) || copies < 1) return res.status(400).json({message:'Title, author, a unique Code 39-compatible book code (letters, numbers, spaces, . $ / + % -; max 40 characters), and at least one copy are required.'});
-  const normalizedCode = book_code.trim().toUpperCase();
+  const normalizedCode = normalizeBarcodeCode(book_code);
+  if (!title?.trim() || !author?.trim() || !normalizedCode || !/^[A-Za-z0-9 .$/+%-]{1,40}$/.test(normalizedCode) || !Number.isInteger(copies) || copies < 1) return res.status(400).json({message:'Title, author, a unique Code 39-compatible book code (letters, numbers, spaces, . $ / + % -; max 40 characters), and at least one copy are required.'});
   try {
     const r = await pool.query(`INSERT INTO library_books (school_id,title,author,isbn,book_code,category,publisher,shelf_location,total_copies,available_copies) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9) RETURNING *`, [req.user.school_id,title.trim(),author.trim(),isbn||null,normalizedCode,category||'General',publisher||null,shelf_location||null,copies]);
     res.status(201).json(r.rows[0]);
@@ -70,12 +75,13 @@ const lookupIsbn = async (req, res) => {
 };
 const updateBook = async (req,res,next) => {
  const {title,author,isbn,book_code,category,publisher,shelf_location,total_copies}=req.body; const copies=Number(total_copies);
- if(!title?.trim()||!author?.trim()||!book_code?.trim()||!/^[A-Za-z0-9 .$/+%-]{1,40}$/.test(book_code.trim())||!Number.isInteger(copies)||copies<1) return res.status(400).json({message:'Provide title, author, a Code 39-compatible book code and a valid copy count.'});
- try { const r=await pool.query(`UPDATE library_books b SET title=$1,author=$2,isbn=$3,book_code=$4,category=$5,publisher=$6,shelf_location=$7,total_copies=$8,available_copies=b.available_copies+($8-b.total_copies) WHERE b.id=$9 AND b.school_id=$10 AND b.available_copies+($8-b.total_copies)>=0 RETURNING b.*`,[title.trim(),author.trim(),isbn||null,book_code.trim().toUpperCase(),category||'General',publisher||null,shelf_location||null,copies,req.params.id,req.user.school_id]); if(!r.rows.length) return res.status(400).json({message:'Book not found, or copy count cannot be lower than copies currently borrowed.'}); res.json(r.rows[0]); } catch(e){if(e.code==='23505')return res.status(409).json({message:'That book/barcode code is already in use.'});next(e);}
+ const normalizedCode=normalizeBarcodeCode(book_code);
+ if(!title?.trim()||!author?.trim()||!normalizedCode||!/^[A-Za-z0-9 .$/+%-]{1,40}$/.test(normalizedCode)||!Number.isInteger(copies)||copies<1) return res.status(400).json({message:'Provide title, author, a Code 39-compatible book code and a valid copy count.'});
+ try { const r=await pool.query(`UPDATE library_books b SET title=$1,author=$2,isbn=$3,book_code=$4,category=$5,publisher=$6,shelf_location=$7,total_copies=$8,available_copies=b.available_copies+($8-b.total_copies) WHERE b.id=$9 AND b.school_id=$10 AND b.available_copies+($8-b.total_copies)>=0 RETURNING b.*`,[title.trim(),author.trim(),isbn||null,normalizedCode,category||'General',publisher||null,shelf_location||null,copies,req.params.id,req.user.school_id]); if(!r.rows.length) return res.status(400).json({message:'Book not found, or copy count cannot be lower than copies currently borrowed.'}); res.json(r.rows[0]); } catch(e){if(e.code==='23505')return res.status(409).json({message:'That book/barcode code is already in use.'});next(e);}
 };
 const listLoans = async (req,res,next) => { try { const r=await pool.query(`SELECT l.*,b.title,b.book_code,COALESCE(s.name,e.full_name) AS borrower_name,CASE WHEN l.student_id IS NOT NULL THEN 'student' ELSE 'staff' END AS borrower_type,c.name AS class_name FROM library_loans l JOIN library_books b ON b.id=l.book_id LEFT JOIN students s ON s.id=l.student_id LEFT JOIN classes c ON c.id=s.class_id LEFT JOIN employees e ON e.id=l.employee_id WHERE l.school_id=$1 AND ($2='all' OR l.status=$2) ORDER BY l.issued_at DESC LIMIT 500`,[req.user.school_id,req.query.status||'all']); res.json(r.rows); } catch(e){next(e);} };
 const scanLoans = async (req, res, next) => {
-  const code = String(req.query.code || '').trim().toUpperCase();
+  const code = normalizeBarcodeCode(req.query.code);
   if (!/^[A-Za-z0-9 .$/+%-]{1,40}$/.test(code)) {
     return res.status(400).json({ message: 'Scan a valid book barcode.' });
   }
